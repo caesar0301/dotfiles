@@ -3,9 +3,9 @@
 # tree-sitter CLI Installer
 # https://tree-sitter.github.io/tree-sitter/
 #
-# Installs the tree-sitter CLI, required by Neovim's
-# :TSInstallFromGrammar for generating parsers from
-# grammar.js sources (:TSInstall uses prebuilt parsers).
+# Installs the tree-sitter CLI, required by nvim-treesitter@main
+# for ALL parser installs (the rewrite branch compiles parsers
+# from source via `tree-sitter build`, not prebuilt binaries).
 #
 # Installation strategy (in priority order):
 #   1. Homebrew formula (library-only on macOS, but links

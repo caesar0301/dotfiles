@@ -25,7 +25,7 @@ This directory contains standalone installer scripts for various development too
 
 ### Text Editors & Tools
 - **`install-neovim.sh`** - Installs Neovim text editor
-- **`install-tree-sitter.sh`** - Installs tree-sitter CLI (parser generator for `:TSInstallFromGrammar`)
+- **`install-tree-sitter.sh`** - Installs tree-sitter CLI (required by nvim-treesitter@main for all parser installs)
 - **`install-fzf.sh`** - Installs fzf fuzzy finder
 - **`install-shfmt.sh`** - Installs shfmt shell formatter
 

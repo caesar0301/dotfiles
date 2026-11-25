@@ -46,7 +46,7 @@ Work the report top to bottom; fix every missing tool, then re-run `:checkhealth
 | `lazy`: git missing | `./lib/install-homebrew.sh` then `brew install git` (macOS: Xcode CLT) |
 | `nvim-treesitter`: tree-sitter CLI missing | `./lib/install-tree-sitter.sh` (brew → cargo → npm) |
 | `nvim-treesitter`: tar/curl missing | `brew install tar curl` (macOS: Xcode CLT) |
-| `nvim-treesitter`: parser missing or ABI mismatch | `:TSUpdate`; parser list lives at `nvim/lua/plugins/nvim-treesitter.lua:15`; `:TSInstallFromGrammar` additionally needs a C compiler |
+| `nvim-treesitter`: parser missing or ABI mismatch | `:TSUpdate`; parser list lives at `nvim/lua/plugins/nvim-treesitter.lua:15`; nvim-treesitter@main compiles all parsers from source via `tree-sitter build`, so the CLI + a C compiler (Xcode CLT) are both required |
 | `vim.health`: ripgrep missing | `brew install ripgrep` (needed by telescope and fzf-lua live grep) |
 | `vim.provider`: Node.js host | `npm install -g neovim` (done by `nvim/install.sh:76`) |
 | `vim.provider`: Python 3 host / pynvim | `./lib/install-nvim-python.sh` (pyenv virtualenv `neovim` + pynvim); override with `export NVIM_PYTHON3=$PYENV_ROOT/versions/neovim` |

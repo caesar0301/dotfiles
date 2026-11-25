@@ -49,8 +49,9 @@ function check_dependencies {
   # Check bc for version comparison (install if missing on Linux)
   install_bc
 
-  # tree-sitter CLI: required by :TSInstallFromGrammar (parser generator).
-  # :TSInstall uses prebuilt parsers, so this is optional but recommended.
+  # tree-sitter CLI: required by nvim-treesitter@main for ALL parser installs.
+  # The rewrite branch compiles parsers from source via `tree-sitter build`,
+  # so without the CLI, no parsers (including markdown) will install.
   install_tree_sitter
 
   # Disable optional providers that are not configured on this machine to keep
