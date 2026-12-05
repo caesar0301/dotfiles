@@ -430,8 +430,10 @@ bind C-a send-prefix
 # create new window to the right of current window
 bind c new-window -a -c '#{pane_current_path}' #!important
 
-# display a message after toggling mouse support
-bind m run "cut -c3- '#{TMUX_CONF}' | sh -s _toggle_mouse" \; display 'mouse #{?#{mouse},on,off}'
+# mouse toggle: moved from prefix + m to prefix + G (#!important keeps Oh my tmux! from
+# restoring its default `bind m` toggle) — avoids accidental prefix + m misclicks
+unbind -T prefix m #!important
+bind G run "cut -c3- '#{TMUX_CONF}' | sh -s _toggle_mouse" \; display 'mouse #{?#{mouse},on,off}' #!important
 
 # prefix + K: clear screen and pane history (flush runaway agent output without killing the session)
 bind K clear-history \; display-message "History cleared!"
