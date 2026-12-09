@@ -119,6 +119,7 @@ The `dotme-xxx` series of custom tools are installed to `~/.local/bin`:
 | `dotme-install-python` | Python installation helper |
 | `dotme-rsync-parallel` | Parallel rsync wrapper |
 | `dotme-run-container` | Docker container runner |
+| `dotme-disk-usage` | Scan `$HOME` space share and find cleanable parts (read-only) |
 
 See [bin/README.md](bin/README.md) for detailed documentation.
 

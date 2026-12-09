@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+"""dotme-disk-usage — scan $HOME, show space proportions, find cleanable parts.
+
+A single-pass, symlink-safe scanner (os.scandir) that reports:
+  * disk capacity / usage of the volume holding $HOME
+  * size share of every top-level entry in $HOME (allocated bytes, like `du`)
+  * drill-down into the biggest directories
+  * known cache/temp/VM/backup locations ranked by reclaimable space, with
+    risk levels and suggested cleanup commands (never deletes anything)
+  * per-category cleanup patterns (node_modules, .venv, __pycache__, ...)
+  * largest individual files and stale downloads
+
+Why Python instead of `du -d`: on macOS `du` is ~3x slower on homes with
+millions of files, and BSD du lacks portable --exclude/--max-depth flags.
+This scanner walks the tree once and aggregates everything in memory.
+
+Usage:
+  dotme-disk-usage                     # full report
+  dotme-disk-usage --top 20           # top 20 rows per section
+  dotme-disk-usage --depth 3          # deeper drill-down (default 2)
+  dotme-disk-usage --min 100M         # hide items below threshold
+  dotme-disk-usage --path ~/Workspace  # scan a different directory
+  dotme-disk-usage --json             # machine-readable output
+  dotme-disk-usage --no-color         # disable ANSI colors
+  dotme-disk-usage --quick            # top-level only (no cleanable scan)
+
+Exit codes: 0 success, 1 bad arguments, 2 scan root missing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import fnmatch
+import json
+import os
+import sys
+import time
+from dataclasses import dataclass, field
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+UNITS = ("B", "K", "M", "G", "T", "P")
+
+# Directories that are *usually* safe to clear or prune. Each entry:
+#   (relative path from $HOME, risk, reclaim hint, suggestion)
+# risk: safe = regenerable cache; caution = may lose state/history;
+#       review = user data, only remove what you know you no longer need.
+KNOWN_CLEANABLE: list[tuple[str, str, str, str]] = [
+    ("Library/Caches", "safe", "all", "rm -rf ~/Library/Caches/* (apps regenerate)"),
+    ("Library/Logs", "safe", "all", "rm -rf ~/Library/Logs/*"),
+    (".cache", "safe", "all", "rm -rf ~/.cache/* (uv/pip/hf/nvim caches)"),
+    (".cargo/registry/cache", "safe", "all", "cargo cache --autoclean"),
+    (".cargo/registry/src", "safe", "all", "cargo cache --autoclean"),
+    (".npm/_cacache", "safe", "all", "npm cache clean --force"),
+    (".rustup/toolchains", "caution", "old toolchains", "rustup toolchain uninstall <old>"),
+    (".pyenv/versions", "caution", "old versions", "pyenv uninstall <old-version>"),
+    (".pyenv/cache", "safe", "all", "rm -rf ~/.pyenv/cache/*"),
+    ("Library/Caches/Homebrew", "safe", "all", "brew cleanup -s"),
+    (".local/share/uv", "safe", "all", "uv cache clean"),
+    (".cache/uv", "safe", "all", "uv cache clean"),
+    ("Library/Developer/Xcode/DerivedData", "safe", "all", "rm -rf ~/Library/Developer/Xcode/DerivedData/*"),
+    ("Library/Developer/Xcode/Archives", "review", "old archives", "delete old .xcarchive manually"),
+    (".gradle/caches", "safe", "all", "rm -rf ~/.gradle/caches/*"),
+    (".m2/repository", "caution", "unused deps", "review before deleting"),
+    (".ollama/models", "review", "unused models", "ollama rm <model>"),
+    (".docker", "caution", "images/volumes", "docker system prune -a"),
+    (".colima/_lima", "caution", "VM disk images", "colima delete (then colima start)"),
+    (".arcbox", "review", "*.bak-* snapshots", "remove obsolete backup dirs"),
+    (".Trash", "safe", "all", "empty Trash"),
+    ("Downloads", "review", "old downloads", "sort by mtime, delete what is stale"),
+    ("Library/Containers", "review", "app containers", "inspect, clear app caches inside"),
+    ("Library/Application Support", "review", "app data", "inspect, clear per-app caches"),
+    ("Library/Group Containers", "review", "app group data", "inspect"),
+]
+
+# Directory-name patterns that are regenerable build/dependency artifacts.
+CLEANABLE_DIR_NAMES: dict[str, tuple[str, str]] = {
+    "node_modules": ("safe", "npm/pnpm install regenerates"),
+    "__pycache__": ("safe", "Python regenerates bytecode"),
+    ".pytest_cache": ("safe", "regenerated on next pytest run"),
+    ".mypy_cache": ("safe", "regenerated on next mypy run"),
+    ".ruff_cache": ("safe", "regenerated on next ruff run"),
+    ".next": ("safe", "next build regenerates"),
+    ".turbo": ("safe", "turborepo regenerates"),
+    ".venv": ("caution", "recreate with python -m venv + pip install"),
+    "venv": ("caution", "recreate with python -m venv + pip install"),
+    "target": ("caution", "cargo/maven build output, rebuildable"),
+    "build": ("caution", "build output, usually rebuildable"),
+    "dist": ("caution", "build output, usually rebuildable"),
+    ".tox": ("safe", "tox recreates env"),
+    ".nox": ("safe", "nox recreates env"),
+    ".gradle": ("safe", "gradle regenerates"),
+    "Pods": ("caution", "pod install regenerates"),
+    ".svelte-kit": ("safe", "build regenerates"),
+    ".nuxt": ("safe", "build regenerates"),
+    ".parcel-cache": ("safe", "build regenerates"),
+    "DerivedData": ("safe", "Xcode rebuilds"),
+    "go-build": ("safe", "go build cache, `go clean -cache`"),
+    "Caches": ("review", "generic cache dir, inspect contents"),
+    "Cache": ("review", "generic cache dir, inspect contents"),
+    "cache": ("review", "generic cache dir, inspect contents"),
+    "tmp": ("review", "temporary files, inspect"),
+    "temp": ("review", "temporary files, inspect"),
+    "logs": ("review", "log files, often rotatable"),
+}
+
+# File patterns that are usually worth reviewing for removal.
+CLEANABLE_FILE_GLOBS: tuple[tuple[str, str, str], ...] = (
+    ("*.log", "review", "log files — check rotation"),
+    ("*.log.*", "review", "rotated logs"),
+    ("*.tmp", "review", "temp files"),
+    ("*.bak", "review", "backup files"),
+    ("*.old", "review", "old versions"),
+    ("*.dmg", "review", "installer disk images"),
+    ("*.pkg", "review", "installer packages"),
+    ("*.zip", "review", "archives"),
+    ("*.tar.gz", "review", "archives"),
+    ("*.iso", "review", "disk images"),
+    ("core", "review", "core dumps"),
+    (".DS_Store", "safe", "Finder metadata, regenerates"),
+)
+GLOB_RISK = {g[0]: (g[1], g[2]) for g in CLEANABLE_FILE_GLOBS}
+
+LARGE_FILE_MIN = 50 * 1000**2  # 50 MB
+STALE_DAYS = 90
+
+# ---------------------------------------------------------------------------
+# Data model
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class Entry:
+    """Aggregated size of one directory (subtree totals after rollup)."""
+
+    path: str
+    alloc: int = 0  # allocated bytes (st_blocks * 512), like du
+    logical: int = 0  # apparent size, like du -A
+    files: int = 0
+    dirs: int = 0
+    is_dir: bool = False
+    mtime: float = 0.0
+    children: list["Entry"] = field(default_factory=list)
+    parent: "Entry | None" = field(default=None, repr=False, compare=False)
+
+    def as_dict(self) -> dict:
+        return {
+            "path": self.path,
+            "alloc": self.alloc,
+            "logical": self.logical,
+            "files": self.files,
+            "dirs": self.dirs,
+            "is_dir": self.is_dir,
+            "mtime": self.mtime,
+        }
+
+
+def stat_size(st: os.stat_result) -> tuple[int, int]:
+    """Return (allocated, logical) bytes. st_blocks is POSIX (512-byte units).
+
+    A sparse file legitimately has st_blocks == 0 while st_size > 0; do not
+    fall back to st_size there, otherwise `du`-style accounting is wrong.
+    Only fall back on platforms that lack st_blocks entirely.
+    """
+    if hasattr(st, "st_blocks"):
+        return st.st_blocks * 512, st.st_size
+    return st.st_size, st.st_size
+
+
+# ---------------------------------------------------------------------------
+# Scanner
+# ---------------------------------------------------------------------------
+
+
+class Scanner:
+    """Single-pass recursive scanner with post-order subtree rollup."""
+
+    def __init__(self, depth: int, watch: set[str], collect: bool = True) -> None:
+        self.depth = depth
+        self.watch = watch
+        self.collect = collect
+        self.errors = 0
+        self.pattern_hits: dict[str, list[int]] = {}  # name -> [alloc, count]
+        self.file_globs: dict[str, list[int]] = {}  # pattern -> [alloc, count]
+        self.largest_files: list[tuple[int, str, float]] = []
+        self.download_files: list[tuple[int, str, float]] = []
+        self.watch_hits: dict[str, Entry] = {}
+
+    def scan_dir(self, path: str, level: int) -> Entry:
+        """Iterative DFS; returns root Entry with correct subtree totals."""
+        e = Entry(path=path, is_dir=True)
+        try:
+            st = os.lstat(path)
+            e.alloc, e.logical = stat_size(st)
+            e.mtime = st.st_mtime
+        except OSError:
+            pass
+        e.dirs = 1
+        if path in self.watch:
+            self.watch_hits[path] = e
+
+        dir_entries: list[Entry] = [e]
+        stack: list[tuple[str, int, Entry]] = [(path, level, e)]
+        while stack:
+            cur, lvl, entry = stack.pop()
+            try:
+                it = os.scandir(cur)
+            except OSError:
+                self.errors += 1
+                continue
+            keep = lvl < self.depth
+            with it:
+                for de in it:
+                    try:
+                        st = de.stat(follow_symlinks=False)
+                        isdir = de.is_dir(follow_symlinks=False)
+                    except OSError:
+                        self.errors += 1
+                        continue
+                    alloc, logical = stat_size(st)
+                    if isdir:
+                        child = Entry(
+                            path=de.path, alloc=alloc, logical=logical,
+                            dirs=1, is_dir=True, mtime=st.st_mtime, parent=entry,
+                        )
+                        dir_entries.append(child)
+                        stack.append((de.path, lvl + 1, child))
+                        if de.path in self.watch:
+                            self.watch_hits[de.path] = child
+                        if keep:
+                            entry.children.append(child)
+                    else:
+                        entry.alloc += alloc
+                        entry.logical += logical
+                        entry.files += 1
+                        self._collect_file(de.name, de.path, alloc, st.st_mtime)
+                        if keep:
+                            entry.children.append(
+                                Entry(path=de.path, alloc=alloc, logical=logical,
+                                      files=1, mtime=st.st_mtime)
+                            )
+        # Post-order rollup: children were appended after their parents.
+        for child in reversed(dir_entries[1:]):
+            p = child.parent
+            if p is not None:
+                p.alloc += child.alloc
+                p.logical += child.logical
+                p.files += child.files
+                p.dirs += child.dirs
+        # Cleanable dir patterns, now that subtree totals are correct.
+        if not self.collect:
+            return e
+        for child in dir_entries[1:]:
+            name = os.path.basename(child.path)
+            if name in CLEANABLE_DIR_NAMES and child.alloc:
+                hit = self.pattern_hits.setdefault(name, [0, 0])
+                hit[0] += child.alloc
+                hit[1] += 1
+        return e
+
+    def _collect_file(self, name: str, path: str, alloc: int, mtime: float) -> None:
+        if not self.collect:
+            return
+        for pattern, _risk, _hint in CLEANABLE_FILE_GLOBS:
+            if fnmatch.fnmatch(name, pattern):
+                hit = self.file_globs.setdefault(pattern, [0, 0])
+                hit[0] += alloc
+                hit[1] += 1
+                break
+        if alloc >= LARGE_FILE_MIN:
+            self.largest_files.append((alloc, path, mtime))
+        if os.path.basename(os.path.dirname(path)) == "Downloads":
+            self.download_files.append((alloc, path, mtime))
+
+    def merge(self, other: "Scanner") -> None:
+        self.errors += other.errors
+        for k, v in other.pattern_hits.items():
+            cur = self.pattern_hits.setdefault(k, [0, 0])
+            cur[0] += v[0]
+            cur[1] += v[1]
+        for k, v in other.file_globs.items():
+            cur = self.file_globs.setdefault(k, [0, 0])
+            cur[0] += v[0]
+            cur[1] += v[1]
+        self.largest_files.extend(other.largest_files)
+        self.download_files.extend(other.download_files)
+        self.watch_hits.update(other.watch_hits)
+
+
+def worker_scan(path: str, depth: int, watch: set[str], collect: bool) -> tuple[Entry, Scanner]:
+    s = Scanner(depth, watch, collect)
+    return s.scan_dir(path, 1), s
+
+
+def scan_home(home: str, depth: int, jobs: int, watch: set[str], collect: bool = True) -> tuple[Entry, Scanner]:
+    """Scan top-level entries (optionally in parallel), return synthetic root."""
+    s = Scanner(depth, watch, collect)
+    root = Entry(path=home, is_dir=True)
+    try:
+        names = sorted(os.listdir(home))
+    except OSError as exc:
+        print(f"Error: cannot list {home}: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    dirs: list[str] = []
+    for name in names:
+        p = os.path.join(home, name)
+        if os.path.islink(p):
+            continue
+        if os.path.isdir(p):
+            dirs.append(p)
+        else:
+            try:
+                st = os.lstat(p)
+                alloc, logical = stat_size(st)
+                root.children.append(
+                    Entry(path=p, alloc=alloc, logical=logical, files=1, mtime=st.st_mtime)
+                )
+                s._collect_file(name, p, alloc, st.st_mtime)
+            except OSError:
+                s.errors += 1
+
+    if jobs > 1 and len(dirs) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+            futs = {ex.submit(worker_scan, p, depth, watch, collect): p for p in dirs}
+            for fut in concurrent.futures.as_completed(futs):
+                try:
+                    child, ws = fut.result()
+                    root.children.append(child)
+                    s.merge(ws)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"Warn: failed scanning {futs[fut]}: {exc}", file=sys.stderr)
+                    s.errors += 1
+    else:
+        for p in dirs:
+            root.children.append(s.scan_dir(p, 1))
+
+    for c in root.children:
+        root.alloc += c.alloc
+        root.logical += c.logical
+        root.files += c.files
+        root.dirs += c.dirs
+    return root, s
+
+
+def known_cleanable(home: str, s: Scanner) -> list[dict]:
+    """Build cleanable-location rows from watched dirs (no re-scan)."""
+    out = []
+    for rel, risk, hint, suggestion in KNOWN_CLEANABLE:
+        e = s.watch_hits.get(os.path.join(home, rel))
+        if e is None:
+            continue
+        out.append(
+            {
+                "path": rel, "alloc": e.alloc, "files": e.files,
+                "risk": risk, "hint": hint, "suggestion": suggestion,
+            }
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Formatting / output
+# ---------------------------------------------------------------------------
+
+
+class Colors:
+    def __init__(self, enabled: bool) -> None:
+        self.red = "\033[0;31m" if enabled else ""
+        self.green = "\033[0;32m" if enabled else ""
+        self.yellow = "\033[0;33m" if enabled else ""
+        self.blue = "\033[0;34m" if enabled else ""
+        self.cyan = "\033[0;36m" if enabled else ""
+        self.bold = "\033[1m" if enabled else ""
+        self.dim = "\033[2m" if enabled else ""
+        self.nc = "\033[0m" if enabled else ""
+
+    def risk(self, level: str) -> str:
+        return {"safe": self.green, "caution": self.yellow, "review": self.red}.get(level, "")
+
+
+def human(n: float, width: int = 9) -> str:
+    """Human-readable size, decimal (1G = 1e9 B) to match df on macOS."""
+    v = float(n)
+    for u in UNITS:
+        if abs(v) < 1000 or u == UNITS[-1]:
+            s = f"{v:.0f}{u}" if u == "B" else f"{v:.1f}{u}"
+            return s.rjust(width)
+        v /= 1000
+    return str(int(n)).rjust(width)
+
+
+def pct(part: int, whole: int) -> str:
+    return f"{100.0 * part / whole:5.1f}%" if whole else "  0.0%"
+
+
+def bar(part: int, whole: int, width: int = 20) -> str:
+    n = min(width, int(round(width * part / whole))) if whole else 0
+    return "█" * n + "·" * (width - n)
+
+
+def relpath(p: str, home: str) -> str:
+    if p == home:
+        return "~"
+    if p.startswith(home + os.sep):
+        return "~/" + p[len(home) + 1 :]
+    return p
+
+
+def fmt_mtime(ts: float) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(ts)) if ts else "?"
+
+
+def rule(c: Colors, title: str = "") -> None:
+    if title:
+        print(f"\n{c.bold}{c.blue}── {title} " + "─" * max(0, 62 - len(title)) + c.nc)
+    else:
+        print(f"{c.dim}" + "─" * 68 + c.nc)
+
+
+def parse_size(s: str) -> int:
+    s = s.strip().upper()
+    if not s:
+        raise argparse.ArgumentTypeError("empty size")
+    mult = 1
+    if s.endswith("B"):
+        s = s[:-1]
+    for i, u in enumerate(UNITS[1:], start=1):
+        if s.endswith(u):
+            mult = 1000**i
+            s = s[: -len(u)]
+            break
+    try:
+        return int(float(s) * mult)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid size: {s!r}") from exc
+
+
+def disk_usage(home: str) -> dict:
+    st = os.statvfs(home)
+    fr = st.f_frsize or st.f_bsize
+    return {
+        "total": st.f_blocks * fr,
+        "free": st.f_bavail * fr,
+        "used": (st.f_blocks - st.f_bfree) * fr,
+    }
+
+
+def print_report(args, root: Entry, home: str, c: Colors, s: Scanner, elapsed: float) -> None:
+    du = disk_usage(home)
+    scanned = root.alloc
+
+    print(f"{c.bold}{c.cyan}🗂  Home Disk Usage Report{c.nc}  {c.dim}{home}{c.nc}")
+    rule(c, "Volume")
+    print(
+        f"  Capacity {human(du['total'])}  Used {human(du['used'])} "
+        f"({pct(du['used'], du['total'])})  Free {human(du['free'])}"
+    )
+    print(f"  {c.dim}Usage bar:{c.nc} [{bar(du['used'], du['total'], 40)}]")
+    print(
+        f"  {c.dim}Scanned {human(scanned)} of {human(du['used'])} used "
+        f"({pct(scanned, du['used'])}) in {root.files:,} files / {root.dirs:,} dirs "
+        f"— {elapsed:.1f}s{c.nc}"
+    )
+    # Sparse VM disk images can make logical size astronomically larger than
+    # allocated size; only show it when it is informative (not >10x).
+    if scanned and root.logical > scanned and root.logical < 10 * scanned:
+        print(
+            f"  {c.dim}Apparent (logical) size {human(root.logical)}; "
+            f"sparse/compressed saves {human(root.logical - scanned)}{c.nc}"
+        )
+
+    # --- top-level share ---------------------------------------------------
+    rule(c, "Top-level space share (allocated)")
+    tops = sorted((x for x in root.children if x.alloc >= args.min), key=lambda x: -x.alloc)
+    other = root.alloc - sum(x.alloc for x in tops)
+    print(f"  {c.dim}{'SIZE':>9} {'SHARE':>7}  {'HOME%':>6}  {'FILES':>9}  ENTRY{c.nc}")
+    for e in tops[: args.top]:
+        print(
+            f"  {human(e.alloc)} {pct(e.alloc, scanned):>7}  {pct(e.alloc, du['used']):>6}  "
+            f"{e.files:>9,}  {bar(e.alloc, scanned, 12)} {relpath(e.path, home)}"
+        )
+    if other >= args.min and len(tops) > args.top:
+        print(f"  {c.dim}{human(other)} {pct(other, scanned):>7}  {'':>6}  {'':>9}  (remaining entries){c.nc}")
+
+    if args.quick:
+        rule(c)
+        print(f"  {c.dim}Report only — nothing was deleted. Errors skipped: {s.errors}{c.nc}")
+        return
+
+    # --- drill down --------------------------------------------------------
+    if args.depth >= 2:
+        big = [e for e in tops[: args.top] if e.is_dir and e.children and e.alloc >= args.min]
+        if big:
+            rule(c, f"Biggest directories (drill-down, depth {args.depth})")
+            for e in big[:6]:
+                print(f"  {c.bold}{relpath(e.path, home)}{c.nc}  {human(e.alloc)}")
+                for k in sorted(e.children, key=lambda x: -x.alloc)[: args.top]:
+                    if k.alloc < args.min:
+                        continue
+                    print(
+                        f"    {human(k.alloc)} {pct(k.alloc, e.alloc):>7}  "
+                        f"{k.files:>8,}  {relpath(k.path, home)}"
+                    )
+                    if args.depth >= 3 and k.children:
+                        for g in sorted(k.children, key=lambda x: -x.alloc)[:5]:
+                            if g.alloc >= args.min:
+                                print(
+                                    f"      {c.dim}{human(g.alloc)} {pct(g.alloc, e.alloc):>7}  "
+                                    f"{g.files:>8,}  {relpath(g.path, home)}{c.nc}"
+                                )
+
+    # --- known cleanable locations -----------------------------------------
+    kc = [x for x in known_cleanable(home, s) if x["alloc"] >= args.min]
+    kc.sort(key=lambda x: -x["alloc"])
+    reclaim_safe = sum(x["alloc"] for x in kc if x["risk"] == "safe")
+    reclaim_caution = sum(x["alloc"] for x in kc if x["risk"] == "caution")
+    rule(c, "Cleanable locations (reclaimable candidates)")
+    print(
+        f"  {c.dim}risk: {c.green}safe{c.nc}{c.dim} (regenerable) · "
+        f"{c.yellow}caution{c.nc}{c.dim} (may lose state) · "
+        f"{c.red}review{c.nc}{c.dim} (your data — inspect first){c.nc}"
+    )
+    print(f"  {c.dim}{'SIZE':>9} {'HOME%':>6}  {'RISK':<8} PATH / suggestion{c.nc}")
+    for x in kc[: args.top]:
+        col = c.risk(x["risk"])
+        print(
+            f"  {human(x['alloc'])} {pct(x['alloc'], du['used']):>6}  "
+            f"{col}{x['risk']:<8}{c.nc} {relpath(os.path.join(home, x['path']), home)}"
+        )
+        print(f"  {c.dim}{'':>9} {'':>6}  {'':<8} ↳ {x['hint']}: {x['suggestion']}{c.nc}")
+    print(
+        f"  {c.green}Safe-to-clear subtotal: {human(reclaim_safe)}{c.nc}   "
+        f"{c.yellow}Caution subtotal: {human(reclaim_caution)}{c.nc}"
+    )
+
+    # --- cleanup patterns --------------------------------------------------
+    pat_rows = [
+        (v[0], v[1], k, *CLEANABLE_DIR_NAMES[k])
+        for k, v in s.pattern_hits.items()
+        if v[0] >= args.min
+    ]
+    glob_rows = [
+        (v[0], v[1], k, *GLOB_RISK[k])
+        for k, v in s.file_globs.items()
+        if v[0] >= args.min
+    ]
+    rows = sorted(pat_rows + glob_rows, reverse=True)
+    if rows:
+        rule(c, "Cleanup patterns found in tree (dir names / file types)")
+        for alloc, count, name, risk, hint in rows[: args.top]:
+            print(
+                f"  {human(alloc)} {pct(alloc, scanned):>7}  {count:>5,} ×  "
+                f"{c.risk(risk)}{risk:<8}{c.nc} {c.bold}{name}{c.nc} {c.dim}— {hint}{c.nc}"
+            )
+
+    # --- largest files & stale downloads -----------------------------------
+    lf = sorted(s.largest_files, reverse=True)[: args.top]
+    if lf:
+        rule(c, "Largest individual files")
+        for alloc, path, mtime in lf:
+            print(f"  {human(alloc)}  {fmt_mtime(mtime)}  {relpath(path, home)}")
+    dl = sorted(s.download_files, reverse=True)[: args.top]
+    if dl:
+        now = time.time()
+        stale = [x for x in dl if now - x[2] > STALE_DAYS * 86400]
+        rule(c, f"Downloads (stale > {STALE_DAYS} days marked)")
+        for alloc, path, mtime in dl[:10]:
+            mark = f"{c.yellow}STALE{c.nc}" if now - mtime > STALE_DAYS * 86400 else "     "
+            print(f"  {human(alloc)}  {fmt_mtime(mtime)}  {mark}  {relpath(path, home)}")
+        if stale:
+            print(f"  {c.dim}Stale total: {human(sum(x[0] for x in stale))}{c.nc}")
+
+    rule(c)
+    print(f"  {c.dim}Report only — nothing was deleted. Verify paths before cleaning. "
+          f"Errors skipped: {s.errors}{c.nc}")
+
+
+def json_report(args, root: Entry, home: str, s: Scanner, elapsed: float) -> None:
+    data = {
+        "home": home,
+        "elapsed": round(elapsed, 2),
+        "errors": s.errors,
+        "volume": disk_usage(home),
+        "scanned": root.as_dict(),
+        "top_level": [e.as_dict() for e in sorted(root.children, key=lambda x: -x.alloc)],
+        "drill_down": {
+            relpath(e.path, home): [c.as_dict() for c in sorted(e.children, key=lambda x: -x.alloc)]
+            for e in root.children
+            if e.is_dir and e.children
+        },
+        "cleanable_locations": known_cleanable(home, s),
+        "cleanable_patterns": {
+            k: {"alloc": v[0], "count": v[1], "risk": CLEANABLE_DIR_NAMES[k][0],
+                "hint": CLEANABLE_DIR_NAMES[k][1]}
+            for k, v in s.pattern_hits.items()
+        },
+        "cleanable_file_globs": {
+            k: {"alloc": v[0], "count": v[1], "risk": GLOB_RISK[k][0], "hint": GLOB_RISK[k][1]}
+            for k, v in s.file_globs.items()
+        },
+        "largest_files": [
+            {"alloc": a, "path": p, "mtime": m} for a, p, m in sorted(s.largest_files, reverse=True)[: args.top]
+        ],
+        "downloads": [
+            {"alloc": a, "path": p, "mtime": m} for a, p, m in sorted(s.download_files, reverse=True)[: args.top]
+        ],
+    }
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(
+        prog="dotme-disk-usage",
+        description="Scan $HOME for space proportions and find cleanable parts (read-only).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Nothing is ever deleted; the report only suggests cleanup commands.",
+    )
+    p.add_argument("--path", default=os.path.expanduser("~"), help="directory to scan (default: $HOME)")
+    p.add_argument("--top", type=int, default=15, help="max rows per section (default: 15)")
+    p.add_argument("--depth", type=int, default=2, help="drill-down depth (default: 2)")
+    p.add_argument("--min", type=parse_size, default=100 * 1000**2, help="hide items below size (default: 100M)")
+    p.add_argument("--jobs", type=int, default=4, help="parallel scan workers (default: 4)")
+    p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    p.add_argument("--quick", action="store_true", help="top-level only, skip cleanable/pattern sections")
+    p.add_argument("--no-color", action="store_true", help="disable ANSI colors")
+    args = p.parse_args()
+
+    if args.top < 1 or args.depth < 1 or args.jobs < 1:
+        p.error("--top/--depth/--jobs must be >= 1")
+    home = os.path.realpath(os.path.expanduser(args.path))
+    if not os.path.isdir(home):
+        print(f"Error: not a directory: {home}", file=sys.stderr)
+        return 2
+
+    c = Colors(enabled=not args.no_color and sys.stdout.isatty() and not args.json)
+    watch = {os.path.join(home, rel) for rel, *_ in KNOWN_CLEANABLE}
+    t0 = time.time()
+    root, s = scan_home(home, args.depth, args.jobs, watch, collect=not args.quick)
+    elapsed = time.time() - t0
+
+    if args.json:
+        json_report(args, root, home, s, elapsed)
+    else:
+        print_report(args, root, home, c, s, elapsed)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        sys.exit(130)

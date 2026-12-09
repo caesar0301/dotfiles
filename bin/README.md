@@ -93,6 +93,41 @@ Python installation helper with version management support.
 
 Parallel rsync wrapper for faster file synchronization.
 
+### Disk Usage / Cleanable Finder (`dotme-disk-usage`)
+
+Scan `$HOME` (or any directory), show space proportions, and find the parts
+worth cleaning. Read-only: it never deletes anything, only suggests commands.
+
+**Features:**
+- Volume capacity/usage bar plus allocated-size share of every top-level entry
+- Drill-down into the biggest directories (configurable depth)
+- Known cache/temp/VM/backup locations ranked by reclaimable space, with risk
+  levels (`safe` / `caution` / `review`) and a suggested cleanup command
+- Cleanup patterns across the whole tree (`node_modules`, `.venv`,
+  `__pycache__`, `target`, `*.zip`, `*.log`, ...) with per-pattern totals
+- Largest individual files and stale downloads
+- Parallel scan workers, JSON output, `--quick` mode
+
+**Usage:**
+```bash
+dotme-disk-usage                       # full report
+dotme-disk-usage --top 20 --depth 3    # more rows, deeper drill-down
+dotme-disk-usage --min 1G              # hide items below 1G
+dotme-disk-usage --path ~/Workspace     # scan a different directory
+dotme-disk-usage --quick               # top-level share only (fastest)
+dotme-disk-usage --json                # machine-readable output
+dotme-disk-usage --no-color            # plain text (also auto when piped)
+```
+
+Options: `--path`, `--top` (default 15), `--depth` (default 2), `--min`
+(default `100M`), `--jobs` (default 4), `--json`, `--quick`, `--no-color`.
+Size suffixes accept `K`/`M`/`G`/`T` with optional `B` (decimal units).
+
+**Implementation note:** Python 3 (`os.scandir` single pass, symlink-safe,
+`st_blocks * 512` allocated bytes like `du`). On macOS this is ~3x faster than
+`du -d` on homes with millions of files, and avoids BSD `du`'s non-portable
+flags. Exit codes: `0` success, `1` bad arguments, `2` scan root missing.
+
 ## Installation and Setup
 
 ### Prerequisites
