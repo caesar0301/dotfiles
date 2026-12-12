@@ -1,5 +1,5 @@
 #############################################################
-# Filename: ~/.config/zsh/config/editor-config.zsh
+# Filename: ~/.config/zsh/config/editor.zsh
 #     About: Editor preference and core aliases
 #     Maintained by xiaming.cxm
 #############################################################

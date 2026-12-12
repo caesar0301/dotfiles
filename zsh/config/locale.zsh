@@ -1,6 +1,6 @@
 #############################################################
-# Filename: ~/.config/zsh/config/locale-config.zsh
-#     About: Configure locale settings for unicode support
+# Filename: ~/.config/zsh/config/locale.zsh
+#     About: Locale environment for UTF-8 / SSH unicode support
 #     Maintained by xiaming.cxm
 #############################################################
 
@@ -14,8 +14,3 @@ export LC_ALL="${LC_ALL:-en_US.UTF-8}"
 export LC_CTYPE="${LC_CTYPE:-en_US.UTF-8}"
 export LC_COLLATE="${LC_COLLATE:-en_US.UTF-8}"
 export LC_MESSAGES="${LC_MESSAGES:-en_US.UTF-8}"
-
-# clicolor
-export CLICOLOR=1
-export LSCOLORS=ExFxBxDxCxegedabagacad
-

@@ -1,5 +1,5 @@
 #############################################################
-# Filename: ~/.config/zsh/config/ai-agents-config.zsh
+# Filename: ~/.config/zsh/config/aliases.zsh
 #     About: Short aliases for AI agent CLIs
 #     Maintained by xiaming.cxm
 #############################################################

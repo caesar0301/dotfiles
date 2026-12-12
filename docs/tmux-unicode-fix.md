@@ -7,7 +7,7 @@ When connecting to remote hosts via SSH in tmux, unicode characters may fail to 
 ### 1. Missing Locale Environment Variables
 - **Cause**: Zsh configuration doesn't export locale variables that SSH passes to remote hosts
 - **Symptom**: Unicode characters (emojis, special symbols) display as `?` or boxes
-- **Location**: `/Users/xiaming/.dotfiles/zsh/init.zsh` lacked locale exports
+- **Location**: `/Users/xiamingchen/.dotfiles/zsh/init.zsh` lacked locale exports
 
 ### 2. SSH Not Passing Locale Variables
 - **Cause**: SSH client doesn't send locale environment variables by default
@@ -28,7 +28,7 @@ When connecting to remote hosts via SSH in tmux, unicode characters may fail to 
 ## Implemented Fixes
 
 ### Fix 1: Locale Configuration File ✅
-**Created**: `/Users/xiaming/.dotfiles/zsh/config/locale-config.zsh`
+**Created**: `/Users/xiamingchen/.dotfiles/zsh/config/locale.zsh`
 
 ```zsh
 # Ensure UTF-8 locale for proper unicode display
@@ -42,18 +42,19 @@ export LC_MESSAGES="${LC_MESSAGES:-en_US.UTF-8}"
 **Purpose**: Sets and exports locale variables that SSH transmits to remote hosts
 
 ### Fix 2: Load Config Files in Init Script ✅
-**Modified**: `/Users/xiaming/.dotfiles/zsh/init.zsh`
+**Modified**: `/Users/xiamingchen/.dotfiles/zsh/init.zsh`
 
 Added automatic loading of config files:
 ```zsh
-# Load config files (locale, proxy, etc.)
-for config_file in "${ZSH_CONFIG_DIR}/config"/*.zsh(N); do
+# Load topic config files in dependency order:
+#   environment (PATH) → locale/colors (env vars) → credentials → aliases/editor
+for config_file in "${ZSH_CONFIG_DIR}"/config/{environment,locale,colors,credentials,editor,aliases}.zsh(N); do
   source "$config_file"
 done
 ```
 
 ### Fix 3: Install Script Updates ✅
-**Modified**: `/Users/xiaming/.dotfiles/zsh/install.sh`
+**Modified**: `/Users/xiamingchen/.dotfiles/zsh/install.sh`
 
 - Added config directory installation
 - Updated cleansing function to remove config directory
@@ -72,12 +73,12 @@ Host *
 
 ```bash
 # Reinstall zsh configuration to apply locale settings
-cd /Users/xiaming/.dotfiles/zsh
+cd /Users/xiamingchen/.dotfiles/zsh
 ./install.sh -s
 
 # Or manually copy config file
 mkdir -p ~/.config/zsh/config
-ln -sf /Users/xiaming/.dotfiles/zsh/config/locale-config.zsh ~/.config/zsh/config/locale-config.zsh
+ln -sf /Users/xiamingchen/.dotfiles/zsh/config/locale.zsh ~/.config/zsh/config/locale.zsh
 ```
 
 ### Step 2: Add SSH Locale Configuration
@@ -214,7 +215,7 @@ echo "💛🩷💙🖤❤️🤍 Remote unicode test: → ↑ ↓ ◼ ◻"
 # Verify zsh config loaded locale
 zsh -c 'echo $LANG $LC_ALL'
 
-# Check if locale-config.zsh is sourced
+# Check if locale.zsh is sourced
 zsh -c 'source ~/.config/zsh/init.zsh && locale'
 
 # Inspect tmux terminal settings
@@ -302,9 +303,9 @@ sudo apt-get install fonts-hack-ttf      # Linux
 
 ## Files Modified
 
-1. `/Users/xiaming/.dotfiles/zsh/config/locale-config.zsh` - New locale configuration
-2. `/Users/xiaming/.dotfiles/zsh/init.zsh` - Updated to load config files
-3. `/Users/xiaming/.dotfiles/zsh/install.sh` - Updated to install config directory
+1. `/Users/xiamingchen/.dotfiles/zsh/config/locale.zsh` - New locale configuration
+2. `/Users/xiamingchen/.dotfiles/zsh/init.zsh` - Updated to load config files
+3. `/Users/xiamingchen/.dotfiles/zsh/install.sh` - Updated to install config directory
 4. SSH config snippet documented inline (no separate file needed)
 
 ## Next Steps

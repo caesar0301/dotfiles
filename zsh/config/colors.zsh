@@ -1,10 +1,15 @@
 #############################################################
-# Filename: ~/.config/zsh/config/terminal-color-config.zsh
-#     About: Restore CLI colors inside tmux when IDE agents
-#              pollute the environment (NO_COLOR, TERM=dumb).
+# Filename: ~/.config/zsh/config/colors.zsh
+#     About: CLI/terminal color environment (single owner)
 #     Maintained by xiaming.cxm
 #############################################################
 
+# Baseline CLI colors
+export CLICOLOR=1
+export LSCOLORS=ExFxBxDxCxegedabagacad
+
+# Restore CLI colors inside tmux when IDE agents
+# pollute the environment (NO_COLOR, TERM=dumb).
 # IDE agents (Cursor, VS Code, CI) often set NO_COLOR=1, FORCE_COLOR=0,
 # and TERM=dumb. Claude Code and similar tools honor these and strip colors.
 if [[ -o interactive && -t 1 && -n "$TMUX" ]]; then

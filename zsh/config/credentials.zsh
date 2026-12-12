@@ -1,5 +1,5 @@
 #############################################################
-# Filename: ~/.config/zsh/config/dashscope-config.zsh
+# Filename: ~/.config/zsh/config/credentials.zsh
 # About: Random credential pair selection for DashScope LLM
 #
 # Reads base_url|api_key pairs from a credential pool file

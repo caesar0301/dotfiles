@@ -100,12 +100,9 @@ export HISTFILE=$HOME/.zhistory
 export HISTSIZE=9999
 export SAVEHIST=9999
 
-# clicolor
-export CLICOLOR=1
-export LSCOLORS=ExFxBxDxCxegedabagacad
-
-# Load config files (locale, proxy, etc.)
-for config_file in "${ZSH_CONFIG_DIR}/config"/*.zsh(N); do
+# Load topic config files in dependency order:
+#   environment (PATH) → locale/colors (env vars) → credentials → aliases/editor
+for config_file in "${ZSH_CONFIG_DIR}"/config/{environment,locale,colors,credentials,editor,aliases}.zsh(N); do
   source "$config_file"
 done
 

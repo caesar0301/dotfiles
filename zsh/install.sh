@@ -70,7 +70,7 @@ install_zsh_plugins() {
 handle_shell_proxy() {
   info "Configuring shell proxy settings..."
 
-  local proxy_source="$THISDIR/config/proxy-config"
+  local proxy_source="$THISDIR/proxy-config"
 
   # Validate source file exists
   [[ -f "$proxy_source" ]] || {
@@ -117,7 +117,7 @@ handle_zsh_config() {
     fi
   done
 
-  # Install config directory files (locale, proxy, etc.)
+  # Install topic config files (locale, colors, environment, aliases, credentials)
   local config_dir="$THISDIR/config"
   local target_config_dir="$ZSH_CONFIG_HOME/config"
 

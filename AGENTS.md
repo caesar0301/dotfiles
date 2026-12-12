@@ -70,7 +70,7 @@ The "Nvim x.y.z is available" warning under `vim.health` is informational; upgra
 - Optional prerequisites via env: `INSTALL_EXTRA_VENV=1` (jenv, gvm, nvm, rbenv), `INSTALL_AI_AGENTS=1` (requires npm >= 20). `install_all.sh` enables the version managers; `install_basics.sh` does not.
 - Modules (`zsh/ nvim/ tmux/ zellij/ emacs/ vifm/ misc/ lisp/ alacritty/`) each have an `install.sh` registered in the orchestrator's `COMPONENTS` array.
 - `lib/` holds `shlib.sh` (logging, path/os helpers) plus one installer per tool; all are independently runnable. Use `ls lib/` rather than trusting a list here.
-- `bin/` → `dotme-*` tools installed to `~/.local/bin` (added to PATH by `zsh/init.zsh`). See `bin/README.md`.
+- `bin/` → `dotme-*` tools installed to `~/.local/bin` (added to PATH by `zsh/config/environment.zsh`). See `bin/README.md`.
 
 ## Conventions
 
